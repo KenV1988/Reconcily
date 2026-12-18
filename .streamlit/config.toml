@@ -1,0 +1,7 @@
+# Reconcily on mõeldud kasutamiseks AINULT oma arvutis.
+[server]
+address = "localhost"        # ei ole kättesaadav teistest arvutitest/võrgust
+headless = false
+
+[browser]
+gatherUsageStats = false     # Streamlit ei saada kasutusstatistikat
