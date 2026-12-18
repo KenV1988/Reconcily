@@ -15,6 +15,11 @@ Failivormingud: `.csv`, `.xlsx`, `.xls`. Veerud tuvastatakse päise nime järgi 
 
 ## Paigaldus ja käivitamine
 Testitud: Python 3.13.
+
+**Kõige lihtsam:** Windowsis topeltklõpsa failil `start.bat` (macOS/Linux/WSL: `./start.sh`).
+Esimesel korral loob see keskkonna ja paigaldab vajaliku, seejärel avab rakenduse brauseris.
+
+Käsitsi:
 ```bash
 python -m venv .venv
 .venv\Scripts\activate          # Windows   (macOS/Linux: source .venv/bin/activate)
@@ -65,6 +70,7 @@ The interface and reports are in Estonian.
 - **VAT check**: ledger VAT account vs the Estonian Tax and Customs Board (EMTA) transactions file.
 - **Expense grouping** into monthly summary invoices by search term (web interface only).
 
-Run: `pip install -r requirements.txt`, then `streamlit run app.py`. Tests: `python -m pytest -q`.
+Run: double-click `start.bat` on Windows (`./start.sh` elsewhere), or `pip install -r requirements.txt`,
+then `streamlit run app.py`. Tests: `python -m pytest -q`.
 The app binds to `localhost`, has no login and must not be hosted publicly. Uploaded files are deleted right
 after they are read. Results are an aid for the bookkeeper, not an official statement. License: not chosen yet.
