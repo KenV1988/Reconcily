@@ -51,7 +51,7 @@ Vea korral on väljumiskood 2 ja veateade algab sõnaga `Viga:`.
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest -q
-python -m pyflakes .
+python -m pyflakes app.py pangavordlus_universaalne.py tests
 ```
 Testandmed on väljamõeldud. Päris pankade eksportfailidega automaatteste ei ole.
 
