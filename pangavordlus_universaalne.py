@@ -52,12 +52,16 @@ VAIKE_EMTA     = "emta.csv"        # käibemaksu-võrdluse jaoks: EMTA toimingut
 # ===========================================================================
 
 
+class ReconcilyError(Exception):
+    """Kasutajale näidatav viga (vale fail, puuduv päis jms).
+    Veebiliides ja käsurida püüavad selle kinni ja näitavad sõnumit."""
+
+
 # ---------------------------------------------------------------------------
 # 1) ABIFUNKTSIOONID
 # ---------------------------------------------------------------------------
-def num(s):
-    """Teisendab teksti numbriks. Saab hakkama nii komaga (-3000,00) kui
-    punktiga (3000.00) ja tuhandeeraldajatega (1 234,56 / 1,234.56)."""
+def num_voi_none(s):
+    """Nagu num(), aga tagastab None, kui tekst EI ole arv (tühi tekst -> 0.0)."""
     s = str(s).strip().replace('\xa0', '').replace(' ', '')
     if not s:
         return 0.0
@@ -71,7 +75,29 @@ def num(s):
     try:
         return round(float(s), 2)
     except ValueError:
-        return 0.0
+        return None
+
+
+def num(s):
+    """Teisendab teksti numbriks. Saab hakkama nii komaga (-3000,00) kui
+    punktiga (3000.00) ja tuhandeeraldajatega (1 234,56 / 1,234.56).
+    Loetamatu tekst -> 0.0 (lugejad märgivad sellised read vahele jäetuks)."""
+    v = num_voi_none(s)
+    return 0.0 if v is None else v
+
+
+def tx(cell):
+    """Kasutaja failist pärit tekstilahter: '='-ga algav väärtus jääb TEKSTIKS,
+    mitte ei muutu Exceli valemiks (valemisüsti kaitse)."""
+    if cell.data_type == 'f':
+        cell.data_type = 's'
+    return cell
+
+
+def _vahele(vahele, allikas, rida, pohjus, r):
+    if vahele is not None:
+        sisu = ' | '.join(str(c).strip() for c in r if str(c).strip())
+        vahele.append({'allikas': allikas, 'rida': rida, 'pohjus': pohjus, 'sisu': sisu[:200]})
 
 
 def parse_date(s):
@@ -196,7 +222,7 @@ def ava_tabel(path):
         try:
             import xlrd
         except ImportError:
-            raise SystemExit("Vana .xls lugemiseks paigalda: pip install xlrd  "
+            raise ReconcilyError("Vana .xls lugemiseks paigalda: pip install xlrd  "
                              "(või salvesta fail Excelis .xlsx kujul).")
         wb = xlrd.open_workbook(file_contents=data)
         ws = wb.sheet_by_index(0)
@@ -221,9 +247,10 @@ def ava_tabel(path):
     return list(csv.reader(io.StringIO(text), delimiter=delim))
 
 
-def loe_pank(path):
+def loe_pank(path, vahele=None):
     """Loeb panga väljavõtte ükskõik millisest pangast (päise nime järgi).
-    D = raha välja, C = raha sisse (vt SEADISTUS). Muu valuuta read jäetakse välja."""
+    D = raha välja, C = raha sisse (vt SEADISTUS). Muu valuuta read jäetakse välja.
+    vahele: valikuline list, kuhu lisatakse kande moodi read, mida ei õnnestunud lugeda."""
     rows = ava_tabel(path)
     H, start = None, 0
     for i, r in enumerate(rows[:30]):
@@ -235,7 +262,7 @@ def loe_pank(path):
             H, start = r, i + 1
             break
     if H is None:
-        raise SystemExit(f"Pangafailist '{path}' ei leitud paiserida (kuupaev + summa).")
+        raise ReconcilyError(f"Pangafailist '{path}' ei leitud paiserida (kuupaev + summa).")
 
     c_date = leia(H, 'makse kuup', 'tehingu kuup', 'value date', 'kuup', 'date', 'päev')
     c_flag = leia(H, 'd/c', 'deebet/kreedit')
@@ -253,10 +280,20 @@ def loe_pank(path):
     def g(r, idx):
         return r[idx].strip() if idx is not None and idx < len(r) else ''
 
+    # Veerud, kust summa tegelikult loetakse (sama valik mis allpool suuna määramisel)
+    if c_flag is not None and c_sum is not None:
+        summa_veerud = [c_sum]
+    elif c_deb is not None and c_kre is not None and c_deb != c_kre:
+        summa_veerud = [c_deb, c_kre]
+    else:
+        summa_veerud = [c for c in (c_sum,) if c is not None]
+
     out = []
     for i, r in enumerate(rows[start:], start=start + 1):
         ds = parse_date(g(r, c_date))
         if not ds:
+            if g(r, c_date) and any(num_voi_none(g(r, c)) for c in summa_veerud):
+                _vahele(vahele, 'Pank', i, 'kuupäev loetamatu', r)
             continue
         if c_cur is not None and g(r, c_cur) and g(r, c_cur).upper() != VALUUTA.upper():
             continue
@@ -280,6 +317,10 @@ def loe_pank(path):
             direction = 'OUT' if v < 0 else 'IN'
             amt = abs(v)
         if not direction or not amt:
+            if any(num_voi_none(g(r, c)) is None for c in summa_veerud):
+                _vahele(vahele, 'Pank', i, 'summa loetamatu', r)
+            elif amt and not direction:
+                _vahele(vahele, 'Pank', i, 'suund (D/C) tundmatu', r)
             continue
         out.append({
             'src_row': i, 'date': ds, 'dir': direction, 'amt': amt,
@@ -290,7 +331,7 @@ def loe_pank(path):
     return out
 
 
-def loe_programm(path):
+def loe_programm(path, pearaamatu_konto=None, vahele=None):
     """Loeb pearaamatu (päise nime järgi). Varakonto: Deebet = sisse, Kreedit = välja.
     Tagastab (kanded, algsaldo, lõppsaldo)."""
     rows = ava_tabel(path)
@@ -302,7 +343,7 @@ def loe_programm(path):
             H, start = r, i + 1
             break
     if H is None:
-        raise SystemExit(f"Pearaamatust '{path}' ei leitud paiserida (kuupaev + deebet).")
+        raise ReconcilyError(f"Pearaamatust '{path}' ei leitud paiserida (kuupaev + deebet).")
 
     c_date  = leia(H, 'kuup', 'date')
     c_deb   = leia(H, 'deebet', 'debit')
@@ -325,7 +366,7 @@ def loe_programm(path):
             if kood or knimi:
                 kontod[(kood, knimi)] = kontod.get((kood, knimi), 0) + 1
         if len(kontod) > 1:
-            soov = PEARAAMATU_KONTO.strip().lower()
+            soov = (PEARAAMATU_KONTO if pearaamatu_konto is None else pearaamatu_konto).strip().lower()
             kandidaadid = []
             if soov:                                   # kasutaja määras koodi/nime
                 kandidaadid = [k for k in kontod
@@ -336,9 +377,9 @@ def loe_programm(path):
             if len(kandidaadid) >= 1:
                 valitud_konto = max(kandidaadid, key=lambda k: kontod[k])
             else:
-                raise SystemExit(
+                raise ReconcilyError(
                     "Pearaamatus on mitu kontot, aga pangakontot ei tuvastatud. "
-                    "Märgi SEADISTUSes PEARAAMATU_KONTO (nt \"1010\" või \"Swedbank\"). "
+                    "Sisesta pangakonto kood või nimi (nt \"1010\" või \"Swedbank\"). "
                     "Leitud kontod: " + ", ".join(f'{k[0]} {k[1]}' for k in kontod))
 
     out = []
@@ -356,6 +397,8 @@ def loe_programm(path):
             continue                                   # jäta muud kontod vahele
         ds = parse_date(g(r, c_date))
         if not ds:
+            if g(r, c_date) and (num_voi_none(g(r, c_deb)) or num_voi_none(g(r, c_kre))):
+                _vahele(vahele, 'Pearaamat', i, 'kuupäev loetamatu', r)
             continue
         deb = num(g(r, c_deb)) if g(r, c_deb) else 0.0
         kre = num(g(r, c_kre)) if g(r, c_kre) else 0.0
@@ -364,6 +407,10 @@ def loe_programm(path):
         elif kre > 0:
             direction, amt = ('OUT' if RAAMATU_DEEBET_ON == 'IN' else 'IN'), kre
         else:
+            if num_voi_none(g(r, c_deb)) is None or num_voi_none(g(r, c_kre)) is None:
+                _vahele(vahele, 'Pearaamat', i, 'summa loetamatu', r)
+            elif deb < 0 or kre < 0:
+                _vahele(vahele, 'Pearaamat', i, 'negatiivne summa (storno?) — ei võrrelda', r)
             continue
         if g(r, c_saldo):
             last_saldo = num(g(r, c_saldo))
@@ -520,7 +567,9 @@ BORD = Border(left=thin, right=thin, top=thin, bottom=thin)
 EUR = '#,##0.00;[Red](#,##0.00);"-"'
 
 
-def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund):
+def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund, ettevote=None, aasta=None, vahele=None):
+    ettevote = ettevote or ETTEVOTE or 'Ettevõtte nimi'
+    aasta = aasta or AASTA or str(date.today().year)
     miss_bank = sorted([b for b in bank if not b['matched'] and not b['xref']], key=lambda x: x['date'])
     only_prog = sorted([p for p in prog if not p['matched'] and not p['xref']], key=lambda x: x['date'])
     xref = sorted([b for b in bank if not b['matched'] and b['xref']], key=lambda x: x['date'])
@@ -530,7 +579,7 @@ def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund):
     ws = wb.active
     ws.title = 'KOKKUVÕTE'
     ws.sheet_view.showGridLines = False
-    ws['A1'] = f'{ETTEVOTE} — Panga ja pearaamatu vastavusse viimine {AASTA}'; ws['A1'].font = TITLE
+    ws['A1'] = f'{ettevote} — Panga ja pearaamatu vastavusse viimine {aasta}'; ws['A1'].font = TITLE
     ws['A2'] = f'Konto {KONTO}. Panga andmed = tõene alus.'; ws['A2'].font = SUB
     ws['A3'] = f'Muus valuutas kui {VALUUTA} read on võrdlusest välja jäetud.'; ws['A3'].font = SUB
 
@@ -596,6 +645,10 @@ def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund):
         r += 1
     ws.cell(r, 1, 'KONTROLL: ① − ② + ③ peab = saldode vahe').font = BOLD
     ws.cell(r, 5, f'=E{rstart}-E{rstart+1}+E{rstart+2}').font = BOLD; ws.cell(r, 5).number_format = EUR; ws.cell(r, 5).fill = YEL
+    if vahele:
+        r += 2
+        ws.cell(r, 1, 'TÄHELEPANU: lugemata jäänud ridu (vt leht ⑤ VAHELE_JAETUD)').font = RED
+        ws.cell(r, 2, len(vahele)).font = RED
     ws.column_dimensions['A'].width = 52
     for col in 'BCDE':
         ws.column_dimensions[col].width = 22
@@ -616,14 +669,14 @@ def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund):
             ws.cell(rr, 1, idx).font = NORM
             dc = ws.cell(rr, 2, d2(x['date'])); dc.font = NORM; dc.number_format = 'DD.MM.YYYY'
             if kind == 'bank':
-                ws.cell(rr, 3, x['name']).font = NORM; ws.cell(rr, 4, x['expl']).font = NORM
+                tx(ws.cell(rr, 3, x['name'])).font = NORM; tx(ws.cell(rr, 4, x['expl'])).font = NORM
             else:
-                ws.cell(rr, 3, x['kirjeldus']).font = NORM; ws.cell(rr, 4, x['alus']).font = NORM
+                tx(ws.cell(rr, 3, x['kirjeldus'])).font = NORM; tx(ws.cell(rr, 4, x['alus'])).font = NORM
             isin = x['dir'] == 'IN'
             ws.cell(rr, 5, 'Laekumine' if isin else 'Väljaminek').font = GREEN if isin else RED
             ws.cell(rr, 6 if isin else 7, x['amt']).font = NORM; ws.cell(rr, 6 if isin else 7).number_format = EUR
             if kind == 'bank':
-                ws.cell(rr, 8, x['arh']).font = NORM; ws.cell(rr, 9, x['dok']).font = NORM
+                tx(ws.cell(rr, 8, x['arh'])).font = NORM; tx(ws.cell(rr, 9, x['dok'])).font = NORM
             else:
                 ws.cell(rr, 8, x['src_row']).font = NORM
             for cc in range(1, 10):
@@ -654,7 +707,7 @@ def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund):
     for idx, b in enumerate(xref, 1):
         ws.cell(rr, 1, idx).font = NORM
         dc = ws.cell(rr, 2, d2(b['date'])); dc.font = NORM; dc.number_format = 'DD.MM.YYYY'
-        ws.cell(rr, 3, b['name']).font = NORM
+        tx(ws.cell(rr, 3, b['name'])).font = NORM
         ws.cell(rr, 4, 'Laekumine' if b['dir'] == 'IN' else 'Väljaminek').font = NORM
         ws.cell(rr, 5, b['amt']).font = NORM; ws.cell(rr, 5).number_format = EUR
         ws.cell(rr, 6, b['xref_amt']).font = NORM; ws.cell(rr, 6).number_format = EUR
@@ -691,7 +744,7 @@ def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund):
             g[k][4] = b['date']
     rr = hr + 1; first = rr
     for k, v in sorted(g.items(), key=lambda kv: -abs(kv[1][1] - kv[1][2])):
-        ws.cell(rr, 1, k).font = NORM; ws.cell(rr, 2, v[0]).font = NORM
+        tx(ws.cell(rr, 1, k)).font = NORM; ws.cell(rr, 2, v[0]).font = NORM
         ws.cell(rr, 3, round(v[1], 2)).font = NORM; ws.cell(rr, 3).number_format = EUR
         ws.cell(rr, 4, round(v[2], 2)).font = NORM; ws.cell(rr, 4).number_format = EUR
         ws.cell(rr, 5, f'=C{rr}-D{rr}').font = NORM; ws.cell(rr, 5).number_format = EUR
@@ -709,6 +762,23 @@ def koosta_excel(bank, prog, algsaldo, loppsaldo, valjund):
     for i, w in enumerate([40, 10, 18, 18, 18, 16, 16]):
         ws.column_dimensions[get_column_letter(i + 1)].width = w
     ws.freeze_panes = f'A{hr+1}'
+
+    # --- ⑤ Vahele jäetud read ---
+    if vahele:
+        ws = wb.create_sheet('⑤ VAHELE_JAETUD'); ws.sheet_view.showGridLines = False
+        ws['A1'] = 'VAHELE JÄETUD READ — näevad välja nagu kanded, kuid neid ei õnnestunud lugeda'; ws['A1'].font = TITLE
+        ws['A2'] = 'Need read EI osale võrdluses. Kontrolli algfailist ja paranda käsitsi.'; ws['A2'].font = SUB
+        hr = 4
+        for i, h in enumerate(['Fail', 'Rea nr failis', 'Põhjus', 'Rea sisu']):
+            c = ws.cell(hr, i + 1, h); c.font = HFONT; c.fill = HFILL; c.border = BORD
+        for rr, v in enumerate(vahele, start=hr + 1):
+            ws.cell(rr, 1, v['allikas']).font = NORM
+            ws.cell(rr, 2, v['rida']).font = NORM
+            ws.cell(rr, 3, v['pohjus']).font = NORM
+            tx(ws.cell(rr, 4, v['sisu'])).font = NORM
+        for i, w in enumerate([12, 14, 40, 90]):
+            ws.column_dimensions[get_column_letter(i + 1)].width = w
+        ws.freeze_panes = f'A{hr+1}'
 
     wb.save(valjund)
 
@@ -818,11 +888,13 @@ KULU_GRUPID = {'4': 'Kaubad, toore, materjal, teenused',
                '9': 'Muud kulud'}
 
 
-def koosta_aruanded(path, valjund):
+def koosta_aruanded(path, valjund, ettevote=None, aasta=None):
     """Koostab pearaamatust bilansi ja kasumiaruande kokkuvõtte (Exceli fail)."""
+    ettevote = ettevote or ETTEVOTE or 'Ettevõtte nimi'
+    aasta = aasta or AASTA or str(date.today().year)
     accs = loe_kontod(path)
     if not accs:
-        raise SystemExit(f"Pearaamatust '{path}' ei õnnestunud kontosid lugeda.")
+        raise ReconcilyError(f"Pearaamatust '{path}' ei õnnestunud kontosid lugeda.")
 
     varad = [a for a in accs if a['kood'][:1] == '1']
     kohustused = [a for a in accs if a['kood'][:1] == '2']
@@ -845,7 +917,7 @@ def koosta_aruanded(path, valjund):
     ws = wb.active
     ws.title = 'KASUMIARUANNE'
     ws.sheet_view.showGridLines = False
-    ws['A1'] = f'{ETTEVOTE} — Kasumiaruanne {AASTA}'; ws['A1'].font = TITLE
+    ws['A1'] = f'{ettevote} — Kasumiaruanne {aasta}'; ws['A1'].font = TITLE
     ws['A2'] = 'Perioodi käibe (selle aasta liikumise) põhjal. Summad eurodes.'; ws['A2'].font = SUB
     r = 4
     for i, h in enumerate(['Konto', 'Nimetus', 'Summa']):
@@ -854,7 +926,7 @@ def koosta_aruanded(path, valjund):
     # Tulud
     ws.cell(r, 2, 'ÄRITULUD').font = BOLD; r += 1
     for a in sorted(tulud, key=lambda x: x['kood']):
-        ws.cell(r, 1, a['kood']).font = NORM; ws.cell(r, 2, a['nimi']).font = NORM
+        tx(ws.cell(r, 1, a['kood'])).font = NORM; tx(ws.cell(r, 2, a['nimi'])).font = NORM
         ws.cell(r, 3, liik(a)).font = NORM; ws.cell(r, 3).number_format = EUR; r += 1
     ws.cell(r, 2, 'Äritulud kokku').font = BOLD
     ws.cell(r, 3, tulu_kokku).font = BOLD; ws.cell(r, 3).number_format = EUR; ws.cell(r, 3).fill = INFILL; r += 2
@@ -865,7 +937,7 @@ def koosta_aruanded(path, valjund):
         if not grp:
             continue
         for a in sorted(grp, key=lambda x: x['kood']):
-            ws.cell(r, 1, a['kood']).font = NORM; ws.cell(r, 2, a['nimi']).font = NORM
+            tx(ws.cell(r, 1, a['kood'])).font = NORM; tx(ws.cell(r, 2, a['nimi'])).font = NORM
             ws.cell(r, 3, round(-liik(a), 2)).font = NORM; ws.cell(r, 3).number_format = EUR; r += 1
     ws.cell(r, 2, 'Ärikulud kokku').font = BOLD
     ws.cell(r, 3, kulu_kokku).font = BOLD; ws.cell(r, 3).number_format = EUR; ws.cell(r, 3).fill = OUTFILL; r += 2
@@ -876,42 +948,41 @@ def koosta_aruanded(path, valjund):
     # ---------- BILANSS ----------
     ws = wb.create_sheet('BILANSS')
     ws.sheet_view.showGridLines = False
-    ws['A1'] = f'{ETTEVOTE} — Bilanss seisuga 31.12.{AASTA}'; ws['A1'].font = TITLE
-    ws['A2'] = 'Lõppsaldode põhjal. Omakapital tuletatud (varad − kohustused).'; ws['A2'].font = SUB
+    ws['A1'] = f'{ettevote} — Bilanss seisuga 31.12.{aasta}'; ws['A1'].font = TITLE
+    ws['A2'] = ('Lõppsaldode põhjal. Omakapital on TULETATUD (varad − kohustused), mitte eraldi kontrollitud — '
+                'bilanss on seetõttu alati tasakaalus. Päris kontroll: leht PROOVIBILANSS.'); ws['A2'].font = SUB
     r = 4
     for i, h in enumerate(['Konto', 'Nimetus', 'Summa']):
         c = ws.cell(r, i + 1, h); c.font = HFONT; c.fill = HFILL; c.alignment = Alignment(horizontal='center'); c.border = BORD
     r += 1
     ws.cell(r, 2, 'VARAD').font = BOLD; r += 1
     for a in sorted(varad, key=lambda x: x['kood']):
-        ws.cell(r, 1, a['kood']).font = NORM; ws.cell(r, 2, a['nimi']).font = NORM
+        tx(ws.cell(r, 1, a['kood'])).font = NORM; tx(ws.cell(r, 2, a['nimi'])).font = NORM
         ws.cell(r, 3, round(a['lopp'], 2)).font = NORM; ws.cell(r, 3).number_format = EUR; r += 1
     ws.cell(r, 2, 'VARAD KOKKU').font = BOLD
     ws.cell(r, 3, varad_kokku).font = BOLD; ws.cell(r, 3).number_format = EUR; ws.cell(r, 3).fill = INFILL; r += 2
     ws.cell(r, 2, 'KOHUSTUSED').font = BOLD; r += 1
     for a in sorted(kohustused, key=lambda x: x['kood']):
-        ws.cell(r, 1, a['kood']).font = NORM; ws.cell(r, 2, a['nimi']).font = NORM
+        tx(ws.cell(r, 1, a['kood'])).font = NORM; tx(ws.cell(r, 2, a['nimi'])).font = NORM
         ws.cell(r, 3, round(a['lopp'], 2)).font = NORM; ws.cell(r, 3).number_format = EUR; r += 1
     ws.cell(r, 2, 'Kohustused kokku').font = BOLD
     ws.cell(r, 3, koh_kokku).font = BOLD; ws.cell(r, 3).number_format = EUR; ws.cell(r, 3).fill = OUTFILL; r += 1
     ws.cell(r, 2, 'Omakapital (tuletatud, sh kasum)').font = BOLD
     ws.cell(r, 3, omakapital).font = BOLD; ws.cell(r, 3).number_format = EUR; r += 1
     ws.cell(r, 2, 'KOHUSTUSED JA OMAKAPITAL KOKKU').font = BOLD
-    ws.cell(r, 3, round(koh_kokku + omakapital, 2)).font = BOLD; ws.cell(r, 3).number_format = EUR; ws.cell(r, 3).fill = YEL; r += 2
-    ws.cell(r, 2, 'Kontroll: varad − (kohustused + omakapital)').font = SUB
-    ws.cell(r, 3, round(varad_kokku - (koh_kokku + omakapital), 2)).font = SUB; ws.cell(r, 3).number_format = EUR
+    ws.cell(r, 3, round(koh_kokku + omakapital, 2)).font = BOLD; ws.cell(r, 3).number_format = EUR; ws.cell(r, 3).fill = YEL
     ws.column_dimensions['A'].width = 10; ws.column_dimensions['B'].width = 48; ws.column_dimensions['C'].width = 16
 
     # ---------- PROOVIBILANSS (kõik kontod) ----------
     ws = wb.create_sheet('PROOVIBILANSS')
     ws.sheet_view.showGridLines = False
-    ws['A1'] = f'{ETTEVOTE} — Proovibilanss (kõik kontod) {AASTA}'; ws['A1'].font = TITLE
+    ws['A1'] = f'{ettevote} — Proovibilanss (kõik kontod) {aasta}'; ws['A1'].font = TITLE
     r = 3
     for i, h in enumerate(['Konto', 'Nimetus', 'Algsaldo', 'Deebet', 'Kreedit', 'Lõppsaldo']):
         c = ws.cell(r, i + 1, h); c.font = HFONT; c.fill = HFILL; c.alignment = Alignment(horizontal='center'); c.border = BORD
     r += 1; first = r
     for a in sorted(accs, key=lambda x: x['kood']):
-        ws.cell(r, 1, a['kood']).font = NORM; ws.cell(r, 2, a['nimi']).font = NORM
+        tx(ws.cell(r, 1, a['kood'])).font = NORM; tx(ws.cell(r, 2, a['nimi'])).font = NORM
         for ci, key in [(3, 'alg'), (4, 'deb'), (5, 'kre'), (6, 'lopp')]:
             ws.cell(r, ci, round(a[key], 2)).font = NORM; ws.cell(r, ci).number_format = EUR
         for cc in range(1, 7):
@@ -921,12 +992,17 @@ def koosta_aruanded(path, valjund):
     ws.cell(r, 2, 'KOKKU').font = BOLD
     ws.cell(r, 4, kindel_summa('D', first, last)).font = BOLD; ws.cell(r, 4).number_format = EUR
     ws.cell(r, 5, kindel_summa('E', first, last)).font = BOLD; ws.cell(r, 5).number_format = EUR
+    r += 1
+    ws.cell(r, 2, 'KONTROLL: deebet − kreedit (peab olema 0)').font = BOLD
+    ws.cell(r, 4, f'=D{r-1}-E{r-1}').font = BOLD; ws.cell(r, 4).number_format = EUR; ws.cell(r, 4).fill = YEL
     for col, w in zip('ABCDEF', [10, 46, 14, 14, 14, 14]):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = 'A4'
 
     wb.save(valjund)
-    return tulu_kokku, kulu_kokku, kasum, varad_kokku, koh_kokku, omakapital
+    # Kahekordse kirjendamise kontroll: kõigi kontode deebetkäive peab võrduma kreeditkäibega.
+    pb_vahe = round(sum(a['deb'] for a in accs) - sum(a['kre'] for a in accs), 2)
+    return tulu_kokku, kulu_kokku, kasum, varad_kokku, koh_kokku, omakapital, pb_vahe
 
 
 # ---------------------------------------------------------------------------
@@ -968,7 +1044,7 @@ def loe_km_programm(path):
     c_tyyp = leia(H, 'tüüp', 'tuup', 'liik', 'type')
     c_kirj = leia(H, 'kirjeldus', 'selgitus', 'description')
     if c_kp is None or c_deb is None or c_kre is None:
-        raise SystemExit("Käibemaksu pearaamatust ei leitud Kuupäev / Deebet / Kreedit veerge.")
+        raise ReconcilyError("Käibemaksu pearaamatust ei leitud Kuupäev / Deebet / Kreedit veerge.")
     prog = defaultdict(float)
     parandused = []
     for r in rows[hidx + 1:]:
@@ -1006,7 +1082,7 @@ def loe_km_emta(path):
     c_summa = leia(H, 'summa muutus', 'summa')
     c_liik = leia(H, 'toimingu liigi nimi', 'liigi nimi', 'toimingu liik', 'toiming')
     if None in (c_kp, c_noue, c_summa, c_liik):
-        raise SystemExit("EMTA failist ei leitud veerge "
+        raise ReconcilyError("EMTA failist ei leitud veerge "
                          "(Toimingu kp / Nõue / Summa muutus / Toimingu liigi nimi).")
     orig = defaultdict(float)
     corr = defaultdict(float)
@@ -1033,8 +1109,9 @@ def loe_km_emta(path):
     return orig, corr, parandused
 
 
-def koosta_kaibemaks(ledger_path, emta_path, valjund):
+def koosta_kaibemaks(ledger_path, emta_path, valjund, ettevote=None):
     """Koostab käibemaksu võrdluse Exceli: parandused (tehtud aasta järgi) + ebakõlad EMTA-ga."""
+    ettevote = ettevote or ETTEVOTE or 'Ettevõtte nimi'
     prog, par_prog = loe_km_programm(ledger_path)
     orig, corr, par_emta = loe_km_emta(emta_path)
     parandused = par_prog + par_emta
@@ -1047,7 +1124,7 @@ def koosta_kaibemaks(ledger_path, emta_path, valjund):
     ws = wb.active
     ws.title = 'PARANDUSED'
     ws.sheet_view.showGridLines = False
-    ws['A1'] = f'{ETTEVOTE} — Käibemaksu parandused (tehtud aasta järgi)'; ws['A1'].font = TITLE
+    ws['A1'] = f'{ettevote} — Käibemaksu parandused (tehtud aasta järgi)'; ws['A1'].font = TITLE
     ws['A2'] = 'Allikad: EMTA toimingud + programmi käsikanded. Miinus = vähendamine.'; ws['A2'].font = SUB
     r = 4
     for aasta in aastad:
@@ -1059,11 +1136,11 @@ def koosta_kaibemaks(ledger_path, emta_path, valjund):
         tot = 0.0
         for _, kp, per, s, allikas, kirj in sorted([p for p in parandused if p[0] == aasta],
                                                     key=lambda x: x[1]):
-            ws.cell(r, 1, kp).font = NORM
-            ws.cell(r, 2, per).font = NORM
+            tx(ws.cell(r, 1, kp)).font = NORM
+            tx(ws.cell(r, 2, per)).font = NORM
             ws.cell(r, 3, s).font = NORM; ws.cell(r, 3).number_format = EUR
             ws.cell(r, 4, allikas).font = NORM
-            ws.cell(r, 5, kirj).font = NORM
+            tx(ws.cell(r, 5, kirj)).font = NORM
             for cc in range(1, 6):
                 ws.cell(r, cc).border = BORD
             tot += s; r += 1
@@ -1077,7 +1154,7 @@ def koosta_kaibemaks(ledger_path, emta_path, valjund):
     # ---------- LEHT 2: EBAKÕLAD EMTA-ga ----------
     ws = wb.create_sheet('EBAKÕLAD EMTA-ga')
     ws.sheet_view.showGridLines = False
-    ws['A1'] = f'{ETTEVOTE} — Programm vs EMTA deklaratsioonid'; ws['A1'].font = TITLE
+    ws['A1'] = f'{ettevote} — Programm vs EMTA deklaratsioonid'; ws['A1'].font = TITLE
     ws['A2'] = ('Programm = arvete KM kuus (kreedit − deebet). EMTA neto = deklareeritud + parandused. '
                 'Punane = lahendamata ebakõla.'); ws['A2'].font = SUB
     r = 4
@@ -1126,8 +1203,60 @@ def koosta_kaibemaks(ledger_path, emta_path, valjund):
     return len(parandused), ebakolad
 
 
+# ---------------------------------------------------------------------------
+# 7) KULUDE KOONDAMINE (kuukoondarved otsingusõna järgi)
+# ---------------------------------------------------------------------------
+def arvuta_koondid(kanded, reeglid):
+    """kanded: [{'d': 'AAAA-KK-PP', 'n': saaja, 'a': summa}], reeglid: [{'term','konto','km'}].
+    Iga kanne läheb ESIMESE sobiva reegli alla. Tagastab (koondid, jaanud), kus
+    koondid = [(arve kuupäev = kuu viimane päev, otsing, konto, km, summa, kannete arv)]."""
+    import calendar
+
+    def viimane_paev(kuu):
+        y, m = int(kuu[:4]), int(kuu[5:7])
+        return f'{calendar.monthrange(y, m)[1]:02d}.{m:02d}.{y}'
+
+    kasutatud, koondid = set(), []
+    for r in reeglid:
+        grp = {}
+        for idx, x in enumerate(kanded):
+            if idx in kasutatud:
+                continue
+            if r['term'] in x['n'].lower():
+                kasutatud.add(idx)
+                g = grp.setdefault(x['d'][:7], [0, 0.0])
+                g[0] += 1
+                g[1] += x['a']
+        for kuu in sorted(grp):
+            koondid.append((viimane_paev(kuu), r['term'], r['konto'], r['km'],
+                            round(grp[kuu][1], 2), grp[kuu][0]))
+    jaanud = [x for i, x in enumerate(kanded) if i not in kasutatud]
+    return koondid, jaanud
+
+
+def koosta_koondarved(koondid, jaanud, valjund):
+    """Salvestab koondarved ja järelejäänud üksikud kulud Exceli faili."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'KOONDARVED'
+    for i, h in enumerate(['Arve kuupäev', 'Otsing', 'Kulukonto', 'KM', 'Summa', 'Kandeid']):
+        c = ws.cell(1, i + 1, h); c.font = HFONT; c.fill = HFILL
+    for r0, k in enumerate(koondid, start=2):
+        for i, v in enumerate(k):
+            tx(ws.cell(r0, i + 1, v))
+        ws.cell(r0, 5).number_format = EUR
+    ws2 = wb.create_sheet('JARELEJAANUD')
+    for i, h in enumerate(['Kuupäev', 'Saaja', 'Summa']):
+        c = ws2.cell(1, i + 1, h); c.font = HFONT; c.fill = HFILL
+    for r0, x in enumerate(sorted(jaanud, key=lambda z: z['d']), start=2):
+        ws2.cell(r0, 1, x['d'])
+        tx(ws2.cell(r0, 2, x['n']))
+        ws2.cell(r0, 3, round(x['a'], 2)).number_format = EUR
+    wb.save(valjund)
+
+
 def main():
-    global ETTEVOTE, AASTA
+    ettevote, aasta = ETTEVOTE, AASTA      # SEADISTUSe vaikeväärtused
     args = sys.argv[1:]
     cmd = args[0].lower() if args else ''
 
@@ -1135,16 +1264,16 @@ def main():
     if cmd in ('kaibemaks', 'käibemaks', 'km', 'vat'):
         ledger = args[1] if len(args) > 1 else VAIKE_PROGRAMM
         emta = args[2] if len(args) > 2 else VAIKE_EMTA
-        if not ETTEVOTE:
-            ETTEVOTE = tuvasta_ettevote_sisust(ledger) or tuvasta_ettevote(ledger, emta)
-        if (ETTEVOTE.lower() in ('ledger', 'programm', 'emta', 'toimingud', 'aruanne', '')
-                or ETTEVOTE.strip().isdigit() or len(ETTEVOTE.strip()) < 3):
-            ETTEVOTE = 'Ettevõtte nimi'
-        if not AASTA:
-            AASTA = tuvasta_aasta(ledger, emta)
-        valjund = args[3] if len(args) > 3 else f'{slug(ETTEVOTE)}_kaibemaks_{AASTA}.xlsx'
-        n_par, ebak = koosta_kaibemaks(ledger, emta, valjund)
-        print(f'Ettevõte: {ETTEVOTE}')
+        if not ettevote:
+            ettevote = tuvasta_ettevote_sisust(ledger) or tuvasta_ettevote(ledger, emta)
+        if (ettevote.lower() in ('ledger', 'programm', 'emta', 'toimingud', 'aruanne', '')
+                or ettevote.strip().isdigit() or len(ettevote.strip()) < 3):
+            ettevote = 'Ettevõtte nimi'
+        if not aasta:
+            aasta = tuvasta_aasta(ledger, emta)
+        valjund = args[3] if len(args) > 3 else f'{slug(ettevote)}_kaibemaks_{aasta}.xlsx'
+        n_par, ebak = koosta_kaibemaks(ledger, emta, valjund, ettevote)
+        print(f'Ettevõte: {ettevote}')
         print(f'Valmis! Salvestatud: {valjund}')
         print(f'  Parandusi kokku: {n_par}')
         print(f'  Lahendamata ebakõlasid (üle 1 €): {len(ebak)}')
@@ -1155,20 +1284,23 @@ def main():
     # --- FUNKTSIOON: bilanss + kasumiaruanne ---
     if cmd in ('aruanne', 'aruanded', 'bilanss', 'kasum'):
         pearaamat = args[1] if len(args) > 1 else VAIKE_PROGRAMM
-        if not ETTEVOTE:
-            ETTEVOTE = tuvasta_ettevote_sisust(pearaamat) or tuvasta_ettevote(pearaamat)
-        if not AASTA:
-            AASTA = tuvasta_aasta(pearaamat)
-        valjund = args[2] if len(args) > 2 else f'{slug(ETTEVOTE)}_aruanded_{AASTA}.xlsx'
-        t, k, kasum, v, koh, ok = koosta_aruanded(pearaamat, valjund)
-        print(f'Ettevõte: {ETTEVOTE}   Aasta: {AASTA}')
+        if not ettevote:
+            ettevote = tuvasta_ettevote_sisust(pearaamat) or tuvasta_ettevote(pearaamat)
+        if not aasta:
+            aasta = tuvasta_aasta(pearaamat)
+        valjund = args[2] if len(args) > 2 else f'{slug(ettevote)}_aruanded_{aasta}.xlsx'
+        t, k, kasum, v, koh, ok, pb_vahe = koosta_aruanded(pearaamat, valjund, ettevote, aasta)
+        print(f'Ettevõte: {ettevote}   Aasta: {aasta}')
         print(f'Valmis! Salvestatud: {valjund}')
         print(f'  Äritulud kokku:   {t:12.2f}')
         print(f'  Ärikulud kokku:   {k:12.2f}')
         print(f'  Aruandeaasta kasum:{kasum:11.2f}')
         print(f'  Varad kokku:      {v:12.2f}')
         print(f'  Kohustused kokku: {koh:12.2f}')
-        print(f'  Omakapital:       {ok:12.2f}')
+        print(f'  Omakapital:       {ok:12.2f}  (tuletatud: varad − kohustused)')
+        if pb_vahe:
+            print(f'  HOIATUS: deebet − kreedit = {pb_vahe:+.2f} (peaks olema 0) — '
+                  f'pearaamat pole täielik või osa ridu jäi lugemata.')
         return
 
     # --- FUNKTSIOON: panga ja pearaamatu võrdlus (vaikimisi) ---
@@ -1176,20 +1308,21 @@ def main():
         args = args[1:]
     pank_fail = args[0] if len(args) > 0 else VAIKE_PANK
     prog_fail = args[1] if len(args) > 1 else VAIKE_PROGRAMM
-    if not ETTEVOTE:
-        ETTEVOTE = tuvasta_ettevote(pank_fail, prog_fail)
-    if not AASTA:
-        AASTA = tuvasta_aasta(pank_fail, prog_fail)
-    valjund = args[2] if len(args) > 2 else f'{slug(ETTEVOTE)}_vastavus_{AASTA}.xlsx'
+    if not ettevote:
+        ettevote = tuvasta_ettevote(pank_fail, prog_fail)
+    if not aasta:
+        aasta = tuvasta_aasta(pank_fail, prog_fail)
+    valjund = args[2] if len(args) > 2 else f'{slug(ettevote)}_vastavus_{aasta}.xlsx'
 
-    bank = loe_pank(pank_fail)
-    prog, algsaldo, loppsaldo = loe_programm(prog_fail)
-    print(f'Ettevõte: {ETTEVOTE}   Aasta: {AASTA}')
+    vahele = []
+    bank = loe_pank(pank_fail, vahele)
+    prog, algsaldo, loppsaldo = loe_programm(prog_fail, vahele=vahele)
+    print(f'Ettevõte: {ettevote}   Aasta: {aasta}')
     print(f'Loetud: pank {len(bank)} {VALUUTA}-kannet, programm {len(prog)} kannet')
 
     sobita(bank, prog)
     leia_ristviited(bank, prog)
-    koosta_excel(bank, prog, algsaldo, loppsaldo, valjund)
+    koosta_excel(bank, prog, algsaldo, loppsaldo, valjund, ettevote, aasta, vahele)
 
     miss = sum(1 for b in bank if not b['matched'] and not b['xref'])
     only = sum(1 for p in prog if not p['matched'] and not p['xref'])
@@ -1198,7 +1331,16 @@ def main():
     print(f'  Pangas puudu programmist: {miss} kannet')
     print(f'  Programmis ainult (pangas pole): {only} kannet')
     print(f'  Tõenäolised sendivahe-vasted: {xr} kannet')
+    if vahele:
+        print(f'  TÄHELEPANU: {len(vahele)} rida jäi lugemata (vt leht ⑤ VAHELE_JAETUD)')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except ReconcilyError as e:
+        print(f'Viga: {e}', file=sys.stderr)
+        sys.exit(2)
+    except FileNotFoundError as e:
+        print(f'Viga: faili ei leitud: {e.filename}', file=sys.stderr)
+        sys.exit(2)

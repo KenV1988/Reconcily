@@ -7,9 +7,14 @@ Käivitamine kohalikult:
     streamlit run app.py
 Avaneb brauseris (http://localhost:8501).
 
-NB! Failid töödeldakse ajutiselt ja kustutatakse kohe pärast aruande loomist.
+NB! Tööriist on mõeldud kasutamiseks AINULT oma arvutis (localhost).
+Üleslaaditud failid kirjutatakse ajutisse kausta ja kustutatakse kohe pärast
+lugemist; aruanne koostatakse mälus ja kettale seda ei salvestata.
 """
+import contextlib
+import io
 import os
+import shutil
 import tempfile
 import streamlit as st
 import pangavordlus_universaalne as P
@@ -21,21 +26,37 @@ st.title("📊 Raamatupidamise võrdlustööriist")
 st.caption("Panga ja pearaamatu võrdlus · Bilanss ja kasumiaruanne · Käibemaks (programm vs EMTA)")
 
 
-def salvesta_ajutiselt(uploaded):
-    """Kirjutab üleslaaditud faili ajutiseks failiks, säilitades laiendi."""
-    suffix = os.path.splitext(uploaded.name)[1] or ".csv"
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    tmp.write(uploaded.getbuffer())
-    tmp.close()
-    return tmp.name
+@contextlib.contextmanager
+def ajutised_failid(*uploaded):
+    """Kirjutab üleslaaditud failid selle käivituse OMA ajutisse kausta (laiend säilib)
+    ja kustutab kogu kausta alati, ka vea korral."""
+    kaust = tempfile.mkdtemp(prefix="reconcily_")
+    try:
+        teed = []
+        for i, u in enumerate(uploaded):
+            suffix = os.path.splitext(u.name)[1] or ".csv"
+            tee = os.path.join(kaust, f"sisend_{i}{suffix}")
+            with open(tee, "wb") as f:
+                f.write(u.getbuffer())
+            teed.append(tee)
+        yield teed
+    finally:
+        shutil.rmtree(kaust, ignore_errors=True)
 
 
-def puhasta(*teed):
-    for t in teed:
-        try:
-            os.remove(t)
-        except OSError:
-            pass
+def naita_viga(e):
+    """Ootuspärane viga (vale fail vms) -> selge sõnum; muu -> ootamatu viga."""
+    if isinstance(e, P.ReconcilyError):
+        st.error(f"Viga: {e}")
+    else:
+        st.error(f"Ootamatu viga ({type(e).__name__}): {e}")
+
+
+def kmd_ettevote(nimi):
+    if (nimi.lower() in ('ledger', 'programm', 'emta', 'toimingud', 'aruanne', '')
+            or nimi.strip().isdigit() or len(nimi.strip()) < 3):
+        return 'Ettevõtte nimi'
+    return nimi
 
 
 funktsioon = st.radio(
@@ -59,40 +80,36 @@ if funktsioon == "Panga ja pearaamatu võrdlus":
     konto = st.text_input("Pangakonto pearaamatus (valikuline, nt 1010 või Swedbank)", "")
 
     if st.button("Käivita võrdlus", type="primary", disabled=not (pank_f and prog_f)):
-        pank_p = prog_p = out = None
         try:
-            with st.spinner("Töötlen..."):
-                pank_p = salvesta_ajutiselt(pank_f)
-                prog_p = salvesta_ajutiselt(prog_f)
-                P.ETTEVOTE = ettevote_sisend.strip() or P.tuvasta_ettevote_sisust(prog_p) \
+            with st.spinner("Töötlen..."), ajutised_failid(pank_f, prog_f) as (pank_p, prog_p):
+                ettevote = ettevote_sisend.strip() or P.tuvasta_ettevote_sisust(prog_p) \
                     or P.tuvasta_ettevote(pank_f.name, prog_f.name)
-                P.AASTA = aasta_sisend.strip() or P.tuvasta_aasta(pank_f.name, prog_f.name)
-                P.PEARAAMATU_KONTO = konto.strip()
+                aasta = aasta_sisend.strip() or P.tuvasta_aasta(pank_f.name, prog_f.name)
 
-                bank = P.loe_pank(pank_p)
-                prog, alg, lopp = P.loe_programm(prog_p)
+                vahele = []
+                bank = P.loe_pank(pank_p, vahele)
+                prog, alg, lopp = P.loe_programm(prog_p, konto.strip(), vahele)
                 P.sobita(bank, prog)
                 P.leia_ristviited(bank, prog)
-                out = os.path.join(tempfile.gettempdir(),
-                                   f"{P.slug(P.ETTEVOTE)}_vastavus_{P.AASTA}.xlsx")
-                P.koosta_excel(bank, prog, alg, lopp, out)
+                puhver = io.BytesIO()
+                P.koosta_excel(bank, prog, alg, lopp, puhver, ettevote, aasta, vahele)
 
                 miss = sum(1 for b in bank if not b['matched'] and not b['xref'])
                 only = sum(1 for p in prog if not p['matched'] and not p['xref'])
                 xr = sum(1 for b in bank if not b['matched'] and b['xref'])
-                andmed = open(out, "rb").read()
 
-            st.success(f"Valmis — {P.ETTEVOTE} {P.AASTA}")
+            st.success(f"Valmis — {ettevote} {aasta}")
             m1, m2, m3 = st.columns(3)
             m1.metric("Programmist puudu", miss)
             m2.metric("Ainult programmis", only)
             m3.metric("Sendivahe-vasted", xr)
-            st.download_button("⬇️ Laadi alla Exceli aruanne", andmed,
-                               file_name=os.path.basename(out), mime=XLSX_MIME)
+            if vahele:
+                st.warning(f"{len(vahele)} rida jäi lugemata ja EI osale võrdluses "
+                           f"(vt aruande leht ⑤ VAHELE_JAETUD).")
+            st.download_button("⬇️ Laadi alla Exceli aruanne", puhver.getvalue(),
+                               file_name=f"{P.slug(ettevote)}_vastavus_{aasta}.xlsx", mime=XLSX_MIME)
         except Exception as e:
-            st.error(f"Viga: {e}")
-        finally:
-            puhasta(pank_p, prog_p, out)
+            naita_viga(e)
 
 # ---------------------------------------------------------------------------
 elif funktsioon == "Bilanss ja kasumiaruanne":
@@ -101,32 +118,29 @@ elif funktsioon == "Bilanss ja kasumiaruanne":
                               type=["csv", "xlsx", "xls"], key="led")
 
     if st.button("Koosta aruanded", type="primary", disabled=not prog_f):
-        prog_p = out = None
         try:
-            with st.spinner("Töötlen..."):
-                prog_p = salvesta_ajutiselt(prog_f)
-                P.ETTEVOTE = ettevote_sisend.strip() or P.tuvasta_ettevote_sisust(prog_p) \
+            with st.spinner("Töötlen..."), ajutised_failid(prog_f) as (prog_p,):
+                ettevote = ettevote_sisend.strip() or P.tuvasta_ettevote_sisust(prog_p) \
                     or P.tuvasta_ettevote(prog_f.name)
-                P.AASTA = aasta_sisend.strip() or P.tuvasta_aasta(prog_f.name)
-                out = os.path.join(tempfile.gettempdir(),
-                                   f"{P.slug(P.ETTEVOTE)}_aruanded_{P.AASTA}.xlsx")
-                t, k, kasum, v, koh, ok = P.koosta_aruanded(prog_p, out)
-                andmed = open(out, "rb").read()
+                aasta = aasta_sisend.strip() or P.tuvasta_aasta(prog_f.name)
+                puhver = io.BytesIO()
+                t, k, kasum, v, koh, ok, pb_vahe = P.koosta_aruanded(prog_p, puhver, ettevote, aasta)
 
-            st.success(f"Valmis — {P.ETTEVOTE} {P.AASTA}")
+            st.success(f"Valmis — {ettevote} {aasta}")
             m1, m2, m3 = st.columns(3)
             m1.metric("Äritulud", f"{t:,.2f}")
             m2.metric("Ärikulud", f"{k:,.2f}")
             m3.metric("Aruandeaasta kasum", f"{kasum:,.2f}")
             m1.metric("Varad", f"{v:,.2f}")
             m2.metric("Kohustused", f"{koh:,.2f}")
-            m3.metric("Omakapital", f"{ok:,.2f}")
-            st.download_button("⬇️ Laadi alla aruanded (Excel)", andmed,
-                               file_name=os.path.basename(out), mime=XLSX_MIME)
+            m3.metric("Omakapital (tuletatud)", f"{ok:,.2f}")
+            if pb_vahe:
+                st.warning(f"Kontroll ei klapi: deebet − kreedit = {pb_vahe:+,.2f} € (peaks olema 0). "
+                           f"Pearaamat pole täielik või osa ridu jäi lugemata.")
+            st.download_button("⬇️ Laadi alla aruanded (Excel)", puhver.getvalue(),
+                               file_name=f"{P.slug(ettevote)}_aruanded_{aasta}.xlsx", mime=XLSX_MIME)
         except Exception as e:
-            st.error(f"Viga: {e}")
-        finally:
-            puhasta(prog_p, out)
+            naita_viga(e)
 
 # ---------------------------------------------------------------------------
 elif funktsioon == "Käibemaks (programm vs EMTA)":
@@ -138,23 +152,15 @@ elif funktsioon == "Käibemaks (programm vs EMTA)":
                               type=["csv", "xlsx", "xls"], key="kmemta")
 
     if st.button("Võrdle käibemaksu", type="primary", disabled=not (led_f and emta_f)):
-        led_p = emta_p = out = None
         try:
-            with st.spinner("Töötlen..."):
-                led_p = salvesta_ajutiselt(led_f)
-                emta_p = salvesta_ajutiselt(emta_f)
-                P.ETTEVOTE = ettevote_sisend.strip() or P.tuvasta_ettevote_sisust(led_p) \
-                    or P.tuvasta_ettevote(led_f.name)
-                if (P.ETTEVOTE.lower() in ('ledger', 'programm', 'emta', 'toimingud', 'aruanne', '')
-                        or P.ETTEVOTE.strip().isdigit() or len(P.ETTEVOTE.strip()) < 3):
-                    P.ETTEVOTE = 'Ettevõtte nimi'
-                P.AASTA = aasta_sisend.strip() or P.tuvasta_aasta(led_f.name, emta_f.name)
-                out = os.path.join(tempfile.gettempdir(),
-                                   f"{P.slug(P.ETTEVOTE)}_kaibemaks_{P.AASTA}.xlsx")
-                n_par, ebak = P.koosta_kaibemaks(led_p, emta_p, out)
-                andmed = open(out, "rb").read()
+            with st.spinner("Töötlen..."), ajutised_failid(led_f, emta_f) as (led_p, emta_p):
+                ettevote = kmd_ettevote(ettevote_sisend.strip() or P.tuvasta_ettevote_sisust(led_p)
+                                        or P.tuvasta_ettevote(led_f.name))
+                aasta = aasta_sisend.strip() or P.tuvasta_aasta(led_f.name, emta_f.name)
+                puhver = io.BytesIO()
+                n_par, ebak = P.koosta_kaibemaks(led_p, emta_p, puhver, ettevote)
 
-            st.success(f"Valmis — {P.ETTEVOTE}")
+            st.success(f"Valmis — {ettevote}")
             m1, m2 = st.columns(2)
             m1.metric("Parandusi kokku", n_par)
             m2.metric("Lahendamata ebakõlasid", len(ebak))
@@ -162,19 +168,14 @@ elif funktsioon == "Käibemaks (programm vs EMTA)":
                 st.write("**Lahendamata ebakõlad (üle 1 €):**")
                 st.table({"Periood": [p for p, _ in ebak],
                           "Vahe (€)": [f"{d:+.2f}" for _, d in ebak]})
-            st.download_button("⬇️ Laadi alla käibemaksu võrdlus (Excel)", andmed,
-                               file_name=os.path.basename(out), mime=XLSX_MIME)
+            st.download_button("⬇️ Laadi alla käibemaksu võrdlus (Excel)", puhver.getvalue(),
+                               file_name=f"{P.slug(ettevote)}_kaibemaks_{aasta}.xlsx", mime=XLSX_MIME)
         except Exception as e:
-            st.error(f"Viga: {e}")
-        finally:
-            puhasta(led_p, emta_p, out)
+            naita_viga(e)
 
 # ---------------------------------------------------------------------------
 else:  # Kulude koondamine (SmartAccounts ettevalmistus)
-    import calendar
     from collections import Counter
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill
 
     st.subheader("Kulude koondamine — koondarvete reeglid")
     st.caption("Lisa otsingusõnu (nt alexela, circle k, maksekeskus). Vali konto + KM. "
@@ -187,44 +188,32 @@ else:  # Kulude koondamine (SmartAccounts ettevalmistus)
     if pank_f and prog_f:
         sig = (pank_f.name, getattr(pank_f, "size", 0), prog_f.name, getattr(prog_f, "size", 0))
         if st.session_state.get("kk_sig") != sig:
-            with st.spinner("Sobitan panga ja pearaamatu..."):
-                pp = gp = None
-                try:
-                    pp = salvesta_ajutiselt(pank_f)
-                    gp = salvesta_ajutiselt(prog_f)
-                    bank = P.loe_pank(pp)
-                    prog, _, _ = P.loe_programm(gp)
+            try:
+                with st.spinner("Sobitan panga ja pearaamatu..."), \
+                        ajutised_failid(pank_f, prog_f) as (pp, gp):
+                    vahele = []
+                    bank = P.loe_pank(pp, vahele)
+                    prog, _, _ = P.loe_programm(gp, vahele=vahele)
                     P.sobita(bank, prog)
                     st.session_state.kk_B = [{"d": str(b["date"]), "n": b["name"], "a": b["amt"]}
                                              for b in bank if not b["matched"] and b["dir"] == "OUT"]
+                    st.session_state.kk_vahele = len(vahele)
                     st.session_state.kk_sig = sig
                     st.session_state.kk_rules = []
-                finally:
-                    puhasta(pp, gp)
+            except Exception as e:
+                naita_viga(e)
+                st.stop()
 
         B = st.session_state.get("kk_B", [])
         st.info(f"Sobitamata kulusid (Grupp B): {len(B)} kannet, "
                 f"{sum(x['a'] for x in B):,.2f} €")
 
+        if st.session_state.get("kk_vahele"):
+            st.warning(f"{st.session_state.kk_vahele} rida jäi failidest lugemata — "
+                       f"täpse nimekirja saad funktsioonist 'Panga ja pearaamatu võrdlus'.")
+
         # arvuta koondid + ülejäänud (session_state reeglite põhjal)
-        def _viim(kuu):
-            y, m = int(kuu[:4]), int(kuu[5:7])
-            return f"{calendar.monthrange(y, m)[1]:02d}.{m:02d}.{y}"
-        kasutatud, koondid = set(), []
-        for r in st.session_state.get("kk_rules", []):
-            grp = {}
-            for idx, x in enumerate(B):
-                if idx in kasutatud:
-                    continue
-                if r["term"] in x["n"].lower():
-                    kasutatud.add(idx)
-                    g = grp.setdefault(x["d"][:7], [0, 0.0])
-                    g[0] += 1
-                    g[1] += x["a"]
-            for kuu in sorted(grp):
-                koondid.append((_viim(kuu), r["term"], r["konto"], r["km"],
-                                round(grp[kuu][1], 2), grp[kuu][0]))
-        jaanud = [x for i, x in enumerate(B) if i not in kasutatud]
+        koondid, jaanud = P.arvuta_koondid(B, st.session_state.get("kk_rules", []))
 
         # soovituslikud otsingusõnad
         def _term(n):
@@ -299,35 +288,12 @@ else:  # Kulude koondamine (SmartAccounts ettevalmistus)
                     f"({sum(x['a'] for x in jaanud):,.2f} €) — vajavad eraldi kodeerimist.")
 
         if st.button("✅ Kinnita ja loo fail", type="primary", disabled=not koondid):
-            wb = Workbook()
-            F = "Arial"
-            hf = PatternFill("solid", start_color="1F4E78")
-            hfc = Font(name=F, bold=True, color="FFFFFF")
-            eur = '#,##0.00;[Red](#,##0.00);"-"'
-            ws = wb.active
-            ws.title = "KOONDARVED"
-            for i, h in enumerate(["Arve kuupäev", "Otsing", "Kulukonto", "KM", "Summa", "Kandeid"]):
-                c = ws.cell(1, i + 1, h)
-                c.font = hfc
-                c.fill = hf
-            for r0, k in enumerate(koondid, start=2):
-                for i, v in enumerate(k):
-                    ws.cell(r0, i + 1, v)
-                ws.cell(r0, 5).number_format = eur
-            ws2 = wb.create_sheet("JARELEJAANUD")
-            for i, h in enumerate(["Kuupäev", "Saaja", "Summa"]):
-                c = ws2.cell(1, i + 1, h)
-                c.font = hfc
-                c.fill = hf
-            for r0, x in enumerate(sorted(jaanud, key=lambda z: z["d"]), start=2):
-                ws2.cell(r0, 1, x["d"])
-                ws2.cell(r0, 2, x["n"])
-                ws2.cell(r0, 3, round(x["a"], 2)).number_format = eur
-            out = os.path.join(tempfile.gettempdir(), "koondarved.xlsx")
-            wb.save(out)
+            puhver = io.BytesIO()
+            P.koosta_koondarved(koondid, jaanud, puhver)
             st.success(f"Valmis — {len(koondid)} koondarvet, {len(jaanud)} üksikut alles.")
-            st.download_button("⬇️ Laadi alla (Excel)", open(out, "rb").read(),
+            st.download_button("⬇️ Laadi alla (Excel)", puhver.getvalue(),
                                file_name="koondarved.xlsx", mime=XLSX_MIME)
 
 st.divider()
-st.caption("Andmeid ei salvestata serverisse — failid töödeldakse ajutiselt ja kustutatakse.")
+st.caption("Töötab ainult sinu arvutis. Üleslaaditud failid kustutatakse kohe pärast lugemist; "
+           "aruannet kettale ei salvestata.")
